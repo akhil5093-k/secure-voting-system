@@ -1,9 +1,9 @@
 const express = require('express');
 const { body, validationResult } = require('express-validator');
-const Election = require('../models/Election');
-const User = require('../models/User');
-const Vote = require('../models/Vote');
-const VoteRecord = require('../models/VoteRecord');
+const { db } = require('../config/firebase');
+const {
+  collection, doc, getDoc, getDocs, setDoc, updateDoc, deleteDoc, query, where, serverTimestamp
+} = require('firebase/firestore');
 const { adminAuth } = require('../middleware/auth');
 
 const router = express.Router();
@@ -18,51 +18,58 @@ router.post('/elections', [
 ], adminAuth, async (req, res) => {
   try {
     const errors = validationResult(req);
-    if (!errors.isEmpty()) {
-      return res.status(400).json({ errors: errors.array() });
-    }
+    if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
 
     const { title, description, startDate, endDate, candidates } = req.body;
 
-    const election = new Election({
+    if (new Date(startDate) < new Date()) {
+      return res.status(400).json({ message: 'Start date cannot be in the past' });
+    }
+    if (new Date(startDate) >= new Date(endDate)) {
+      return res.status(400).json({ message: 'End date must be after start date' });
+    }
+
+    const electionId = `election_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+
+    const electionData = {
+      id: electionId,
       title,
       description,
-      startDate: new Date(startDate),
-      endDate: new Date(endDate),
-      candidates: candidates.map(candidate => ({
-        name: candidate.name,
-        description: candidate.description || '',
-        imageUrl: candidate.imageUrl || ''
-      })),
+      startDate: new Date(startDate).toISOString(),
+      endDate: new Date(endDate).toISOString(),
+      candidates: candidates.map((c, i) => {
+        if (!c.name || c.name.trim().length < 4) {
+          throw new Error('Each candidate name must be at least 4 characters');
+        }
+        return {
+          _id: `candidate_${Date.now()}_${i}`,
+          name: c.name,
+          description: c.description || '',
+          imageUrl: c.imageUrl || '',
+          voteCount: 0
+        };
+      }),
       createdBy: req.user._id,
-      status: 'active'
-    });
+      status: 'active',
+      totalVotes: 0,
+      createdAt: new Date().toISOString()
+    };
 
-    await election.save();
-
-    res.status(201).json({
-      message: 'Election created successfully',
-      election
-    });
+    await setDoc(doc(db, 'elections', electionId), electionData);
+    res.status(201).json({ message: 'Election created successfully', election: electionData });
   } catch (error) {
     console.error('Create election error:', error);
     res.status(500).json({ message: 'Server error creating election' });
   }
 });
 
-// Get all elections (admin view)
+// Get all elections (admin)
 router.get('/elections', adminAuth, async (req, res) => {
   try {
-    const elections = await Election.find()
-      .populate('createdBy', 'firstName lastName email')
-      .sort({ createdAt: -1 });
-
-    const electionsWithStats = elections.map(election => ({
-      ...election.toObject(),
-      currentStatus: election.currentStatus
-    }));
-
-    res.json(electionsWithStats);
+    const snap = await getDocs(collection(db, 'elections'));
+    const elections = snap.docs.map(d => ({ ...d.data(), _id: d.id }));
+    elections.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+    res.json(elections);
   } catch (error) {
     console.error('Get admin elections error:', error);
     res.status(500).json({ message: 'Server error fetching elections' });
@@ -70,69 +77,23 @@ router.get('/elections', adminAuth, async (req, res) => {
 });
 
 // Update election
-router.put('/elections/:id', [
-  body('title').optional().trim().isLength({ min: 1 }),
-  body('description').optional().trim().isLength({ min: 1 }),
-  body('startDate').optional().isISO8601(),
-  body('endDate').optional().isISO8601()
-], adminAuth, async (req, res) => {
+router.put('/elections/:id', adminAuth, async (req, res) => {
   try {
-    console.log(`📝 Update election request for ID: ${req.params.id}`);
-    
-    const errors = validationResult(req);
-    if (!errors.isEmpty()) {
-      return res.status(400).json({ errors: errors.array() });
-    }
+    const electionSnap = await getDoc(doc(db, 'elections', req.params.id));
+    if (!electionSnap.exists()) return res.status(404).json({ message: 'Election not found' });
 
-    // Find election with ObjectId handling
-    let election = await Election.findById(req.params.id);
-    
-    if (!election) {
-      // Try finding by string comparison if ObjectId fails
-      const allElections = await Election.find({});
-      election = allElections.find(e => e._id.toString() === req.params.id);
-    }
-    
-    if (!election) {
-      console.log(`❌ Election not found for update: ${req.params.id}`);
-      return res.status(404).json({ message: 'Election not found' });
-    }
-
-    console.log(`✅ Election found for update: "${election.title}"`);
-
-    // Don't allow updates if voting has started
+    const election = electionSnap.data();
     if (election.totalVotes > 0) {
-      console.log(`❌ Cannot update election with votes: ${election.totalVotes} votes cast`);
-      return res.status(400).json({ 
-        message: 'Cannot update election after voting has started' 
-      });
+      return res.status(400).json({ message: 'Cannot update election after voting has started' });
     }
 
-    // Update using Mongoose updateOne method
-    const updateData = { ...req.body };
-    
-    // Convert date strings to Date objects if present
-    if (updateData.startDate) updateData.startDate = new Date(updateData.startDate);
-    if (updateData.endDate) updateData.endDate = new Date(updateData.endDate);
-    
-    const updateResult = await Election.updateOne(
-      { _id: election._id },
-      { $set: updateData }
-    );
-    
-    if (updateResult.modifiedCount === 1) {
-      // Fetch updated election
-      const updatedElection = await Election.findById(election._id);
-      console.log(`✅ Election "${election.title}" updated successfully`);
-      
-      res.json({
-        message: 'Election updated successfully',
-        election: updatedElection
-      });
-    } else {
-      console.log(`❌ Failed to update election: ${req.params.id}, updateResult:`, updateResult);
-      res.status(500).json({ message: 'Failed to update election' });
-    }
+    const updates = { ...req.body };
+    if (updates.startDate) updates.startDate = new Date(updates.startDate).toISOString();
+    if (updates.endDate) updates.endDate = new Date(updates.endDate).toISOString();
+
+    await updateDoc(doc(db, 'elections', req.params.id), updates);
+    const updated = await getDoc(doc(db, 'elections', req.params.id));
+    res.json({ message: 'Election updated successfully', election: { ...updated.data(), _id: updated.id } });
   } catch (error) {
     console.error('Update election error:', error);
     res.status(500).json({ message: 'Server error updating election' });
@@ -142,136 +103,70 @@ router.put('/elections/:id', [
 // Delete election
 router.delete('/elections/:id', adminAuth, async (req, res) => {
   try {
-    console.log(`🗑️ Delete election request for ID: ${req.params.id}`);
-    
-    // Get raw election data from database to handle mixed ObjectId types
-    const db = require('mongoose').connection.db;
-    const rawElections = await db.collection('elections').find({}).toArray();
-    
-    // Find election by matching string representation of ID
-    const election = rawElections.find(e => e._id.toString() === req.params.id);
-    
-    if (!election) {
-      console.log(`❌ Election not found for deletion: ${req.params.id}`);
-      return res.status(404).json({ message: 'Election not found' });
-    }
+    const electionSnap = await getDoc(doc(db, 'elections', req.params.id));
+    if (!electionSnap.exists()) return res.status(404).json({ message: 'Election not found' });
 
-    console.log(`✅ Election found for deletion: "${election.title}"`);
-    console.log(`   ID: ${election._id} (Type: ${typeof election._id})`);
-    console.log(`   Votes: ${election.totalVotes}`);
+    // Delete related votes and vote records
+    const votesQ = query(collection(db, 'votes'), where('electionId', '==', req.params.id));
+    const votesSnap = await getDocs(votesQ);
+    for (const v of votesSnap.docs) await deleteDoc(doc(db, 'votes', v.id));
 
-    // Admin can delete elections even with votes, but we'll clean up related data
-    if (election.totalVotes > 0) {
-      console.log(`⚠️ Admin deleting election with ${election.totalVotes} votes - cleaning up related data`);
-      
-      // Delete related votes and vote records
-      try {
-        const voteDeleteResult = await db.collection('votes').deleteMany({ 
-          electionId: election._id 
-        });
-        console.log(`🧹 Deleted ${voteDeleteResult.deletedCount} votes`);
-        
-        const voteRecordDeleteResult = await db.collection('voterecords').deleteMany({ 
-          electionId: election._id 
-        });
-        console.log(`🧹 Deleted ${voteRecordDeleteResult.deletedCount} vote records`);
-      } catch (cleanupError) {
-        console.error('⚠️ Error cleaning up votes:', cleanupError);
-        // Continue with election deletion even if cleanup fails
-      }
-    }
+    const recordsQ = query(collection(db, 'voteRecords'), where('electionId', '==', req.params.id));
+    const recordsSnap = await getDocs(recordsQ);
+    for (const r of recordsSnap.docs) await deleteDoc(doc(db, 'voteRecords', r.id));
 
-    // Delete the election
-    const deleteResult = await db.collection('elections').deleteOne({ 
-      _id: election._id 
-    });
-    
-    console.log(`🧪 Delete operation result:`, deleteResult);
-    
-    if (deleteResult.deletedCount === 1) {
-      console.log(`✅ Election "${election.title}" deleted successfully`);
-      res.json({ 
-        message: election.totalVotes > 0 
-          ? `Election deleted successfully. ${election.totalVotes} votes were also removed.`
-          : 'Election deleted successfully'
-      });
-    } else {
-      console.log(`❌ Failed to delete election: ${req.params.id}`);
-      res.status(500).json({ message: 'Failed to delete election' });
-    }
+    await deleteDoc(doc(db, 'elections', req.params.id));
+    res.json({ message: 'Election deleted successfully' });
   } catch (error) {
     console.error('Delete election error:', error);
     res.status(500).json({ message: 'Server error deleting election' });
   }
 });
 
-// Get election analytics
+// Election analytics
 router.get('/elections/:id/analytics', adminAuth, async (req, res) => {
   try {
-    console.log(`📊 Analytics request for election ID: ${req.params.id}`);
-    
-    // Find election with ObjectId handling
-    let election = await Election.findById(req.params.id);
-    
-    if (!election) {
-      // Try finding by string comparison if ObjectId fails
-      const allElections = await Election.find({});
-      election = allElections.find(e => e._id.toString() === req.params.id);
-    }
-    
-    if (!election) {
-      console.log(`❌ Election not found for analytics: ${req.params.id}`);
-      return res.status(404).json({ message: 'Election not found' });
-    }
+    const electionSnap = await getDoc(doc(db, 'elections', req.params.id));
+    if (!electionSnap.exists()) return res.status(404).json({ message: 'Election not found' });
+    const election = electionSnap.data();
 
-    console.log(`✅ Election found for analytics: "${election.title}"`);
+    const usersQ = query(collection(db, 'users'), where('role', '==', 'voter'), where('isActive', '==', true));
+    const usersSnap = await getDocs(usersQ);
+    const totalUsers = usersSnap.size;
 
-    // Get vote distribution by time
-    const votes = await Vote.find({ electionId: election._id })
-      .sort({ timestamp: 1 });
+    const recordsQ = query(collection(db, 'voteRecords'), where('electionId', '==', req.params.id));
+    const recordsSnap = await getDocs(recordsQ);
+    const totalVoters = recordsSnap.size;
 
-    const hourlyVotes = {};
-    votes.forEach(vote => {
-      const hour = new Date(vote.timestamp).getHours();
-      hourlyVotes[hour] = (hourlyVotes[hour] || 0) + 1;
-    });
-
-    // Get total registered users vs voters
-    const totalUsers = await User.countDocuments({ role: 'voter', isActive: true });
-    const totalVoters = await VoteRecord.countDocuments({ electionId: election._id });
-
-    const analytics = {
-      electionId: election._id,
+    res.json({
+      electionId: req.params.id,
       title: election.title,
-      totalVotes: election.totalVotes,
+      totalVotes: election.totalVotes || 0,
       totalUsers,
       totalVoters,
       turnoutPercentage: totalUsers > 0 ? ((totalVoters / totalUsers) * 100).toFixed(2) : 0,
-      hourlyDistribution: hourlyVotes,
-      candidateResults: election.candidates.map(candidate => ({
-        name: candidate.name,
-        votes: candidate.voteCount,
-        percentage: election.totalVotes > 0 
-          ? ((candidate.voteCount / election.totalVotes) * 100).toFixed(2)
-          : 0
+      candidateResults: (election.candidates || []).map(c => ({
+        name: c.name,
+        votes: c.voteCount || 0,
+        percentage: election.totalVotes > 0
+          ? ((c.voteCount || 0) / election.totalVotes * 100).toFixed(2) : 0
       }))
-    };
-
-    console.log(`📊 Analytics generated for "${election.title}": ${election.totalVotes} total votes`);
-    res.json(analytics);
+    });
   } catch (error) {
     console.error('Get analytics error:', error);
     res.status(500).json({ message: 'Server error fetching analytics' });
   }
 });
 
-// Get all users (admin view)
+// Get all users
 router.get('/users', adminAuth, async (req, res) => {
   try {
-    const users = await User.find({ role: 'voter' })
-      .select('-password')
-      .sort({ createdAt: -1 });
-
+    const q = query(collection(db, 'users'), where('role', '==', 'voter'));
+    const snap = await getDocs(q);
+    const users = snap.docs.map(d => {
+      const { password, ...u } = d.data();
+      return { ...u, _id: d.id };
+    });
     res.json(users);
   } catch (error) {
     console.error('Get users error:', error);
@@ -279,21 +174,16 @@ router.get('/users', adminAuth, async (req, res) => {
   }
 });
 
-// Toggle user active status
+// Toggle user status
 router.patch('/users/:id/toggle-status', adminAuth, async (req, res) => {
   try {
-    const user = await User.findById(req.params.id);
-    if (!user) {
-      return res.status(404).json({ message: 'User not found' });
-    }
+    const userSnap = await getDoc(doc(db, 'users', req.params.id));
+    if (!userSnap.exists()) return res.status(404).json({ message: 'User not found' });
 
-    user.isActive = !user.isActive;
-    await user.save();
+    const user = userSnap.data();
+    await updateDoc(doc(db, 'users', req.params.id), { isActive: !user.isActive });
 
-    res.json({
-      message: `User ${user.isActive ? 'activated' : 'deactivated'} successfully`,
-      user
-    });
+    res.json({ message: `User ${!user.isActive ? 'activated' : 'deactivated'} successfully` });
   } catch (error) {
     console.error('Toggle user status error:', error);
     res.status(500).json({ message: 'Server error updating user status' });

@@ -56,6 +56,12 @@ const CreateElection = () => {
     setError('');
 
     // Validation
+    if (new Date(formData.startDate) < new Date()) {
+      setError('Start date cannot be in the past');
+      setLoading(false);
+      return;
+    }
+
     if (new Date(formData.startDate) >= new Date(formData.endDate)) {
       setError('End date must be after start date');
       setLoading(false);
@@ -65,6 +71,13 @@ const CreateElection = () => {
     const validCandidates = formData.candidates.filter(c => c.name.trim());
     if (validCandidates.length < 2) {
       setError('At least 2 candidates are required');
+      setLoading(false);
+      return;
+    }
+
+    const shortName = validCandidates.find(c => c.name.trim().length < 4);
+    if (shortName) {
+      setError('Each candidate name must be at least 4 characters');
       setLoading(false);
       return;
     }
@@ -83,8 +96,10 @@ const CreateElection = () => {
     }
   };
 
-  // Set minimum date to today
-  const today = new Date().toISOString().split('T')[0];
+  // Set minimum datetime to now (rounded to current minute)
+  const now = new Date();
+  now.setSeconds(0, 0);
+  const today = now.toISOString().slice(0, 16);
 
   return (
     <div className="max-w-4xl mx-auto py-8 px-4">
@@ -202,10 +217,11 @@ const CreateElection = () => {
                       <input
                         type="text"
                         required
+                        minLength={4}
                         value={candidate.name}
                         onChange={(e) => handleCandidateChange(index, 'name', e.target.value)}
                         className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-primary-500 focus:border-primary-500"
-                        placeholder="Candidate full name"
+                        placeholder="Candidate full name (min 4 characters)"
                       />
                     </div>
 

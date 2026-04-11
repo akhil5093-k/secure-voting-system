@@ -1,260 +1,150 @@
 const express = require('express');
 const { body, validationResult } = require('express-validator');
 const crypto = require('crypto');
-const Election = require('../models/Election');
-const Vote = require('../models/Vote');
-const VoteRecord = require('../models/VoteRecord');
-const User = require('../models/User');
+const { db } = require('../config/firebase');
+const {
+  collection, doc, getDoc, getDocs, setDoc, updateDoc, query, where, serverTimestamp
+} = require('firebase/firestore');
 const { auth } = require('../middleware/auth');
 const { sendVoteConfirmation } = require('../utils/email');
 
 const router = express.Router();
 
+const createVoterHash = (userId, electionId, salt) =>
+  crypto.createHash('sha256').update(userId + electionId + salt).digest('hex');
+
+const encryptVote = (candidateId, key) => {
+  const keyBuffer = Buffer.from(key.padEnd(32, '0').substring(0, 32));
+  const iv = crypto.randomBytes(16);
+  const cipher = crypto.createCipheriv('aes-256-cbc', keyBuffer, iv);
+  let encrypted = cipher.update(candidateId, 'utf8', 'hex');
+  encrypted += cipher.final('hex');
+  return iv.toString('hex') + ':' + encrypted;
+};
+
 // Cast vote
 router.post('/', [
-  body('electionId').isMongoId(),
-  body('candidateId').isMongoId(),
+  body('electionId').notEmpty(),
+  body('candidateId').notEmpty(),
   body('otp').isLength({ min: 6, max: 6 })
 ], auth, async (req, res) => {
   try {
-    console.log(`🗳️ Vote casting request received from user: ${req.user.email}`);
-    console.log(`📋 Request data:`, { 
-      electionId: req.body.electionId, 
-      candidateId: req.body.candidateId, 
-      otp: req.body.otp?.length ? `${req.body.otp.length} chars` : 'missing'
-    });
-    
     const errors = validationResult(req);
-    if (!errors.isEmpty()) {
-      console.log(`❌ Validation errors:`, errors.array());
-      return res.status(400).json({ errors: errors.array() });
-    }
+    if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
 
     const { electionId, candidateId, otp } = req.body;
-    
-    // Refresh user data from database to get latest OTP info with ObjectId handling
-    let user = await User.findById(req.user._id);
-    
-    if (!user) {
-      // Try finding by string comparison if ObjectId fails
-      const allUsers = await User.find({});
-      user = allUsers.find(u => u._id.toString() === req.user._id.toString());
-    }
-    
-    if (!user) {
-      console.log(`❌ User not found: ${req.user._id}`);
-      return res.status(401).json({ message: 'User not found' });
-    }
-    
-    console.log(`✅ User found for vote casting: ${user.email}`);
 
-    // Check if OTP was recently verified (within last 5 minutes)
-    const fiveMinutesAgo = new Date(Date.now() - 5 * 60 * 1000);
-    
-    // Development bypass or simplified OTP check
-    const isDevelopmentBypass = process.env.NODE_ENV === 'development' && otp === '123456';
-    
-    if (!isDevelopmentBypass) {
-      // For existing users without new fields, just check basic OTP
-      if (user.otpCode && user.otpExpires) {
-        // Check OTP hasn't expired
-        if (user.otpExpires < new Date()) {
-          return res.status(400).json({ message: 'OTP has expired. Please request a new one.' });
-        }
-        
-        // Verify the OTP matches
-        if (user.otpCode !== otp) {
-          return res.status(400).json({ message: 'Invalid OTP' });
-        }
-      } else {
-        return res.status(400).json({ 
-          message: 'No valid OTP found. Please request a new OTP.' 
+    // Get fresh user data
+    const userSnap = await getDoc(doc(db, 'users', req.user._id));
+    if (!userSnap.exists()) return res.status(401).json({ message: 'User not found' });
+    const user = { ...userSnap.data(), _id: userSnap.id };
+
+    // Verify OTP
+    const isDev = process.env.NODE_ENV === 'development' && otp === '123456';
+    if (!isDev) {
+      if (!user.otpCode || !user.otpExpires) {
+        return res.status(400).json({ message: 'No valid OTP found. Please request a new OTP.' });
+      }
+      if (new Date(user.otpExpires) < new Date()) {
+        return res.status(400).json({ message: 'OTP has expired. Please request a new one.' });
+      }
+      if (user.otpCode !== otp) {
+        return res.status(400).json({ message: 'Invalid OTP' });
+      }
+    }
+
+    // Get election
+    const electionSnap = await getDoc(doc(db, 'elections', electionId));
+    if (!electionSnap.exists()) return res.status(404).json({ message: 'Election not found' });
+    const election = { ...electionSnap.data(), _id: electionSnap.id };
+
+    // Check election is active
+    const now = new Date();
+    if (new Date(election.startDate) > now || new Date(election.endDate) < now) {
+      return res.status(400).json({ message: 'Election is not active' });
+    }
+
+    // Check candidate exists
+    const candidate = (election.candidates || []).find(c => c._id === candidateId);
+    if (!candidate) return res.status(400).json({ message: 'Candidate not found' });
+
+    // Check already voted
+    const voteRecordQuery = query(
+      collection(db, 'voteRecords'),
+      where('userId', '==', req.user._id),
+      where('electionId', '==', electionId)
+    );
+    const existingVote = await getDocs(voteRecordQuery);
+    if (!existingVote.empty) return res.status(400).json({ message: 'You have already voted in this election' });
+
+    // Create anonymous vote
+    const salt = crypto.randomBytes(32).toString('hex');
+    const voterHash = createVoterHash(req.user._id, electionId, salt);
+    const encryptedVote = encryptVote(candidateId, process.env.ENCRYPTION_KEY);
+    const verificationHash = crypto.createHash('sha256')
+      .update(voterHash + encryptedVote + Date.now()).digest('hex');
+    const ipAddress = req.ip || 'unknown';
+
+    const voteId = `vote_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+    await setDoc(doc(db, 'votes', voteId), {
+      electionId, voterHash, encryptedVote, verificationHash, ipAddress,
+      timestamp: new Date().toISOString()
+    });
+
+    // Save vote record
+    const recordId = `record_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+    await setDoc(doc(db, 'voteRecords', recordId), {
+      userId: req.user._id,
+      electionId,
+      votedAt: new Date().toISOString()
+    });
+
+    // Update candidate vote count
+    const updatedCandidates = election.candidates.map(c =>
+      c._id === candidateId ? { ...c, voteCount: (c.voteCount || 0) + 1 } : c
+    );
+    await updateDoc(doc(db, 'elections', electionId), {
+      candidates: updatedCandidates,
+      totalVotes: (election.totalVotes || 0) + 1
+    });
+
+    // Clear OTP
+    await updateDoc(doc(db, 'users', req.user._id), {
+      otpCode: null, otpExpires: null, otpVerified: false
+    });
+
+    await sendVoteConfirmation(user.email, election.title);
+
+    res.json({ message: 'Vote cast successfully', verificationHash, timestamp: new Date() });
+  } catch (error) {
+    console.error('Vote casting error:', error);
+    res.status(500).json({ message: 'Server error casting vote' });
+  }
+});
+
+// Vote history
+router.get('/history', auth, async (req, res) => {
+  try {
+    const q = query(collection(db, 'voteRecords'), where('userId', '==', req.user._id));
+    const snap = await getDocs(q);
+
+    const history = [];
+    for (const record of snap.docs) {
+      const r = record.data();
+      const electionSnap = await getDoc(doc(db, 'elections', r.electionId));
+      if (electionSnap.exists()) {
+        const e = electionSnap.data();
+        history.push({
+          electionTitle: e.title,
+          electionDescription: e.description,
+          votedAt: r.votedAt,
+          electionEndDate: e.endDate,
+          electionId: r.electionId
         });
       }
     }
 
-    // Get election with ObjectId handling
-    let election = await Election.findById(electionId);
-    
-    if (!election) {
-      // Try finding by string comparison if ObjectId fails
-      const allElections = await Election.find({});
-      election = allElections.find(e => e._id.toString() === electionId);
-    }
-    
-    if (!election) {
-      console.log(`❌ Election not found: ${electionId}`);
-      return res.status(404).json({ message: 'Election not found' });
-    }
-    
-    console.log(`✅ Election found: "${election.title}"`);
-    console.log(`🗳️ Vote casting attempt by ${user.email} for election: ${election.title}`);
-
-    // Check if election is active
-    const now = new Date();
-    if (now < election.startDate || now > election.endDate) {
-      return res.status(400).json({ message: 'Election is not active' });
-    }
-
-    // Check if candidate exists
-    const candidate = election.candidates.id(candidateId);
-    if (!candidate) {
-      return res.status(400).json({ message: 'Candidate not found' });
-    }
-
-    // Check if user has already voted
-    const existingVoteRecord = await VoteRecord.findOne({
-      userId: user._id,
-      electionId: electionId
-    });
-
-    if (existingVoteRecord) {
-      return res.status(400).json({ message: 'You have already voted in this election' });
-    }
-
-    // Create anonymous voter hash
-    const salt = crypto.randomBytes(32).toString('hex');
-    const voterHash = Vote.createVoterHash(user._id.toString(), electionId, salt);
-
-    // Encrypt vote
-    const encryptedVote = Vote.encryptVote(candidateId, process.env.ENCRYPTION_KEY);
-
-    // Create verification hash
-    const verificationHash = crypto
-      .createHash('sha256')
-      .update(voterHash + encryptedVote + Date.now())
-      .digest('hex');
-
-    // Get client IP
-    const ipAddress = req.ip || req.connection.remoteAddress || 'unknown';
-
-    // Save vote (anonymous)
-    const vote = new Vote({
-      electionId,
-      voterHash,
-      encryptedVote,
-      verificationHash,
-      ipAddress
-    });
-
-    console.log('💾 Saving anonymous vote to database...');
-    await vote.save();
-    console.log('✅ Anonymous vote saved successfully');
-
-    // Record that user has voted (for preventing double voting)
-    const voteRecord = new VoteRecord({
-      userId: user._id,
-      electionId
-    });
-
-    console.log('💾 Saving vote record to database...');
-    await voteRecord.save();
-    console.log('✅ Vote record saved successfully');
-
-    // Update candidate vote count and election total
-    console.log(`📊 Updating vote counts - Candidate: ${candidate.name}, Current: ${candidate.voteCount}`);
-    candidate.voteCount += 1;
-    election.totalVotes += 1;
-    
-    console.log(`📊 New vote counts - Candidate: ${candidate.voteCount}, Total: ${election.totalVotes}`);
-    console.log('💾 Saving election with updated vote counts...');
-    await election.save();
-    console.log('✅ Election vote counts updated successfully');
-
-    // Clear user's OTP after successful vote
-    console.log('🧹 Clearing user OTP after successful vote...');
-    user.otpCode = undefined;
-    user.otpExpires = undefined;
-    if (user.otpVerified !== undefined) user.otpVerified = false;
-    if (user.otpVerifiedAt !== undefined) user.otpVerifiedAt = undefined;
-    await user.save();
-    console.log('✅ User OTP cleared successfully');
-
-    console.log(`✅ Vote cast successfully by ${user.email} for election: ${election.title}`);
-    console.log(`📊 Final counts - Candidate "${candidate.name}": ${candidate.voteCount}, Election total: ${election.totalVotes}`);
-
-    // Send confirmation email
-    await sendVoteConfirmation(user.email, election.title);
-
-    res.json({
-      message: 'Vote cast successfully',
-      verificationHash,
-      timestamp: vote.timestamp
-    });
-
-  } catch (error) {
-    console.error('Vote casting error:', error);
-    
-    // Handle duplicate vote attempt
-    if (error.code === 11000) {
-      return res.status(400).json({ 
-        message: 'Duplicate vote detected' 
-      });
-    }
-
-    res.status(500).json({ 
-      message: 'Server error casting vote',
-      error: process.env.NODE_ENV === 'development' ? error.message : undefined
-    });
-  }
-});
-
-// Get user's vote history (just elections they've voted in)
-router.get('/history', auth, async (req, res) => {
-  try {
-    console.log(`📊 Fetching vote history for user: ${req.user.email} (ID: ${req.user._id})`);
-    
-    // First try with ObjectId
-    let voteRecords = await VoteRecord.find({ userId: req.user._id })
-      .sort({ votedAt: -1 });
-    
-    console.log(`📊 Found ${voteRecords.length} vote records with ObjectId query`);
-    
-    // If no records found, try with string comparison fallback
-    if (voteRecords.length === 0) {
-      console.log(`🔄 Trying fallback method for vote history...`);
-      
-      // Get all vote records and filter manually
-      const allVoteRecords = await VoteRecord.find({});
-      voteRecords = allVoteRecords.filter(record => 
-        record.userId.toString() === req.user._id.toString()
-      ).sort((a, b) => new Date(b.votedAt) - new Date(a.votedAt));
-      
-      console.log(`📊 Found ${voteRecords.length} vote records with fallback method`);
-    }
-
-    // Manually populate election data to handle orphaned records
-    const history = [];
-    
-    for (const record of voteRecords) {
-      try {
-        // Try to find the election
-        let election = await Election.findById(record.electionId);
-        
-        if (!election) {
-          // Try fallback method
-          const allElections = await Election.find({});
-          election = allElections.find(e => e._id.toString() === record.electionId.toString());
-        }
-        
-        if (election) {
-          history.push({
-            electionTitle: election.title,
-            electionDescription: election.description,
-            votedAt: record.votedAt,
-            electionEndDate: election.endDate,
-            electionId: election._id
-          });
-          console.log(`✅ Added election "${election.title}" to history`);
-        } else {
-          console.log(`⚠️ Skipping orphaned vote record for election ID: ${record.electionId}`);
-        }
-      } catch (error) {
-        console.log(`❌ Error processing vote record: ${error.message}`);
-      }
-    }
-
-    console.log(`✅ Returning ${history.length} vote history records`);
+    history.sort((a, b) => new Date(b.votedAt) - new Date(a.votedAt));
     res.json(history);
   } catch (error) {
     console.error('Vote history error:', error);

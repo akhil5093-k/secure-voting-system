@@ -1,120 +1,67 @@
 const express = require('express');
-const { body, validationResult } = require('express-validator');
-const Election = require('../models/Election');
-const VoteRecord = require('../models/VoteRecord');
-const { auth, adminAuth } = require('../middleware/auth');
+const { db } = require('../config/firebase');
+const {
+  collection, doc, getDoc, getDocs, query, where, orderBy
+} = require('firebase/firestore');
+const { auth } = require('../middleware/auth');
 
 const router = express.Router();
 
-// Get all elections (including past ones) - fallback route
+const getElectionStatus = (election) => {
+  const now = new Date();
+  if (election.status === 'cancelled') return 'cancelled';
+  if (election.status === 'draft') return 'draft';
+  const start = new Date(election.startDate);
+  const end = new Date(election.endDate);
+  if (now < start) return 'upcoming';
+  if (now > end) return 'completed';
+  return 'active';
+};
+
+const hasUserVoted = async (userId, electionId) => {
+  const q = query(
+    collection(db, 'voteRecords'),
+    where('userId', '==', userId),
+    where('electionId', '==', electionId)
+  );
+  const snap = await getDocs(q);
+  return !snap.empty;
+};
+
+// Get all elections
 router.get('/all', auth, async (req, res) => {
   try {
-    console.log('🚀 All Elections API called by user:', req.user.email);
-    
-    // Get all elections regardless of status or date
-    const allElections = await Election.find({})
-      .populate('createdBy', 'firstName lastName')
-      .sort({ createdAt: -1 }); // Sort by newest first
-
-    console.log(`📊 Found ${allElections.length} total elections (all statuses)`);
-
-    // Add vote status for each election
-    const electionsWithVoteStatus = await Promise.all(
-      allElections.map(async (election) => {
-        // Try ObjectId query first
-        let voteRecord = await VoteRecord.findOne({
-          userId: req.user._id,
-          electionId: election._id
-        });
-
-        // If not found, try fallback method
-        if (!voteRecord) {
-          const allVoteRecords = await VoteRecord.find({});
-          voteRecord = allVoteRecords.find(record => 
-            record.userId.toString() === req.user._id.toString() &&
-            record.electionId.toString() === election._id.toString()
-          );
-        }
-
-        const hasVoted = !!voteRecord;
-        const now = new Date();
-        const isActive = election.status === 'active' && 
-                        election.startDate <= now && 
-                        election.endDate >= now;
-
-        return {
-          ...election.toObject(),
-          hasVoted,
-          currentStatus: election.currentStatus,
-          isCurrentlyActive: isActive
-        };
-      })
-    );
-
-    console.log('✅ Returning all elections to frontend:', electionsWithVoteStatus.length);
-    res.json(electionsWithVoteStatus);
+    const snap = await getDocs(collection(db, 'elections'));
+    const elections = await Promise.all(snap.docs.map(async (d) => {
+      const e = { ...d.data(), _id: d.id };
+      const voted = await hasUserVoted(req.user._id, d.id);
+      return { ...e, hasVoted: voted, currentStatus: getElectionStatus(e) };
+    }));
+    elections.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+    res.json(elections);
   } catch (error) {
     console.error('Get all elections error:', error);
-    res.status(500).json({ message: 'Server error fetching all elections' });
+    res.status(500).json({ message: 'Server error fetching elections' });
   }
 });
 
-// Get all active elections
+// Get active elections
 router.get('/', auth, async (req, res) => {
   try {
-    console.log('🚀 Elections API called by user:', req.user.email);
+    const q = query(collection(db, 'elections'), where('status', '==', 'active'));
+    const snap = await getDocs(q);
     const now = new Date();
-    console.log(`🕐 Current time: ${now}`);
-    
-    // Get all active elections first, then filter in JavaScript to handle timezone issues
-    const allActiveElections = await Election.find({
-      status: 'active'
-    }).populate('createdBy', 'firstName lastName');
 
-    console.log(`📊 Found ${allActiveElections.length} total active elections`);
+    const elections = await Promise.all(snap.docs.map(async (d) => {
+      const e = { ...d.data(), _id: d.id };
+      const start = new Date(e.startDate);
+      const end = new Date(e.endDate);
+      if (now < start || now > end) return null;
+      const voted = await hasUserVoted(req.user._id, d.id);
+      return { ...e, hasVoted: voted, currentStatus: 'active', isCurrentlyActive: true };
+    }));
 
-    // Filter elections that are currently running
-    const currentElections = allActiveElections.filter(election => {
-      const isCurrentlyActive = election.startDate <= now && election.endDate >= now;
-      console.log(`🗳️ Election "${election.title}": Currently active = ${isCurrentlyActive}`);
-      console.log(`   Start: ${election.startDate}, End: ${election.endDate}`);
-      return isCurrentlyActive;
-    });
-
-    console.log(`📊 Found ${currentElections.length} currently active elections for user: ${req.user.email}`);
-
-    // Check if user has voted in each election
-    const electionsWithVoteStatus = await Promise.all(
-      currentElections.map(async (election) => {
-        // Try ObjectId query first
-        let voteRecord = await VoteRecord.findOne({
-          userId: req.user._id,
-          electionId: election._id
-        });
-
-        // If not found, try fallback method
-        if (!voteRecord) {
-          const allVoteRecords = await VoteRecord.find({});
-          voteRecord = allVoteRecords.find(record => 
-            record.userId.toString() === req.user._id.toString() &&
-            record.electionId.toString() === election._id.toString()
-          );
-        }
-
-        const hasVoted = !!voteRecord;
-        console.log(`🗳️ Election "${election.title}": User has voted = ${hasVoted}`);
-
-        return {
-          ...election.toObject(),
-          hasVoted,
-          currentStatus: election.currentStatus,
-          isCurrentlyActive: true // Since we already filtered for currently active elections
-        };
-      })
-    );
-
-    console.log('✅ Returning elections to frontend:', electionsWithVoteStatus.length);
-    res.json(electionsWithVoteStatus);
+    res.json(elections.filter(Boolean));
   } catch (error) {
     console.error('Get elections error:', error);
     res.status(500).json({ message: 'Server error fetching elections' });
@@ -124,51 +71,13 @@ router.get('/', auth, async (req, res) => {
 // Get election by ID
 router.get('/:id', auth, async (req, res) => {
   try {
-    console.log(`🔍 Fetching election ID: ${req.params.id}`);
-    
-    // Find election using multiple methods to handle ObjectId issues
-    let election = await Election.findById(req.params.id)
-      .populate('createdBy', 'firstName lastName');
-    
-    if (!election) {
-      // Try finding by string comparison if ObjectId fails
-      const allElections = await Election.find({}).populate('createdBy', 'firstName lastName');
-      election = allElections.find(e => e._id.toString() === req.params.id);
-    }
+    const electionSnap = await getDoc(doc(db, 'elections', req.params.id));
+    if (!electionSnap.exists()) return res.status(404).json({ message: 'Election not found' });
 
-    if (!election) {
-      console.log(`❌ Election not found: ${req.params.id}`);
-      return res.status(404).json({ message: 'Election not found' });
-    }
+    const election = { ...electionSnap.data(), _id: electionSnap.id };
+    const voted = await hasUserVoted(req.user._id, req.params.id);
 
-    console.log(`📊 Election found: "${election.title}"`);
-    console.log(`📊 Election status: ${election.status}`);
-    console.log(`📊 Election dates: ${election.startDate} to ${election.endDate}`);
-    console.log(`📊 Current status: ${election.currentStatus}`);
-
-    // Check if user has voted
-    let voteRecord = await VoteRecord.findOne({
-      userId: req.user._id,
-      electionId: election._id
-    });
-
-    // If not found, try fallback method
-    if (!voteRecord) {
-      const allVoteRecords = await VoteRecord.find({});
-      voteRecord = allVoteRecords.find(record => 
-        record.userId.toString() === req.user._id.toString() &&
-        record.electionId.toString() === election._id.toString()
-      );
-    }
-
-    const hasVoted = !!voteRecord;
-    console.log(`🗳️ User ${req.user.email} has voted: ${hasVoted}`);
-
-    res.json({
-      ...election.toObject(),
-      hasVoted,
-      currentStatus: election.currentStatus
-    });
+    res.json({ ...election, hasVoted: voted, currentStatus: getElectionStatus(election) });
   } catch (error) {
     console.error('Get election error:', error);
     res.status(500).json({ message: 'Server error fetching election' });
@@ -178,51 +87,31 @@ router.get('/:id', auth, async (req, res) => {
 // Get election results
 router.get('/:id/results', auth, async (req, res) => {
   try {
-    console.log(`🔍 Fetching results for election ID: ${req.params.id}`);
-    
-    // Find election using multiple methods to handle ObjectId issues
-    let election = await Election.findById(req.params.id);
-    
-    if (!election) {
-      // Try finding by string comparison if ObjectId fails
-      const allElections = await Election.find({});
-      election = allElections.find(e => e._id.toString() === req.params.id);
-    }
+    const electionSnap = await getDoc(doc(db, 'elections', req.params.id));
+    if (!electionSnap.exists()) return res.status(404).json({ message: 'Election not found' });
 
-    if (!election) {
-      console.log(`❌ Election not found: ${req.params.id}`);
-      return res.status(404).json({ message: 'Election not found' });
-    }
-
-    console.log(`✅ Election found: "${election.title}"`);
-    console.log(`📊 Status: ${election.status}, Total votes: ${election.totalVotes}`);
-
-    // Only show results if election is completed or user is admin
+    const election = { ...electionSnap.data(), _id: electionSnap.id };
     const now = new Date();
-    if (now < election.endDate && req.user.role !== 'admin') {
-      return res.status(403).json({ 
-        message: 'Results not available until election ends' 
-      });
+
+    if (new Date(election.endDate) > now && req.user.role !== 'admin') {
+      return res.status(403).json({ message: 'Results not available until election ends' });
     }
 
-    const results = {
+    res.json({
       electionId: election._id,
       title: election.title,
       totalVotes: election.totalVotes || 0,
-      candidates: election.candidates.map(candidate => ({
-        _id: candidate._id,
-        name: candidate.name,
-        voteCount: candidate.voteCount || 0,
-        percentage: (election.totalVotes && election.totalVotes > 0)
-          ? ((candidate.voteCount || 0) / election.totalVotes * 100).toFixed(2)
+      candidates: (election.candidates || []).map(c => ({
+        _id: c._id,
+        name: c.name,
+        voteCount: c.voteCount || 0,
+        percentage: election.totalVotes > 0
+          ? ((c.voteCount || 0) / election.totalVotes * 100).toFixed(2)
           : 0
       })),
-      status: election.currentStatus,
+      status: getElectionStatus(election),
       endDate: election.endDate
-    };
-
-    console.log(`📊 Returning results:`, JSON.stringify(results, null, 2));
-    res.json(results);
+    });
   } catch (error) {
     console.error('Get results error:', error);
     res.status(500).json({ message: 'Server error fetching results' });

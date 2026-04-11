@@ -1,44 +1,42 @@
-const mongoose = require('mongoose');
 const bcrypt = require('bcryptjs');
-const User = require('./models/User');
+const { db } = require('./config/firebase');
+const { collection, getDocs, setDoc, doc, query, where } = require('firebase/firestore');
 require('dotenv').config();
 
 const createAdmin = async () => {
   try {
-    await mongoose.connect(process.env.MONGODB_URI || 'mongodb://localhost:27017/voting_system');
-    console.log('Connected to MongoDB');
+    const email = 'akhilnayak509321@gmail.com';
+    const q = query(collection(db, 'users'), where('email', '==', email));
+    const snap = await getDocs(q);
 
-    // Check if admin already exists
-    const existingAdmin = await User.findOne({ email: 'admin@votingsystem.com' });
-    if (existingAdmin) {
-      console.log('❌ Admin already exists with email: admin@votingsystem.com');
-      console.log('💡 Try logging in with: admin@votingsystem.com / admin123');
-      return;
+    if (!snap.empty) {
+      console.log('Admin already exists.');
+      console.log('Email: akhilnayak509321@gmail.com');
+      process.exit(0);
     }
 
-    // Create new admin
-    const adminPassword = await bcrypt.hash('admin123', 12);
-    const admin = new User({
-      email: 'admin@votingsystem.com',
-      password: adminPassword,
-      firstName: 'Admin',
-      lastName: 'User',
-      studentId: 'ADMIN999',
+    const hashedPassword = await bcrypt.hash('Akhil5093@', 12);
+    const userId = `user_admin_${Date.now()}`;
+
+    await setDoc(doc(db, 'users', userId), {
+      id: userId,
+      email,
+      password: hashedPassword,
+      firstName: 'Akhil',
+      lastName: 'Nayak',
+      studentId: 'ADMIN001',
       role: 'admin',
       isVerified: true,
-      isActive: true
+      isActive: true,
+      createdAt: new Date().toISOString()
     });
 
-    await admin.save();
-    console.log('✅ New admin account created successfully!');
-    console.log('📧 Email: admin@votingsystem.com');
-    console.log('🔑 Password: admin123');
-    console.log('💡 You can now login with these credentials');
-    
+    console.log('✅ Admin created!');
+    console.log('Email: akhilnayak509321@gmail.com');
+    process.exit(0);
   } catch (error) {
-    console.error('Error creating admin:', error);
-  } finally {
-    await mongoose.connection.close();
+    console.error('Error:', error.message);
+    process.exit(1);
   }
 };
 

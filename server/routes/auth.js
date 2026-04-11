@@ -1,7 +1,10 @@
 const express = require('express');
 const { body, validationResult } = require('express-validator');
-const crypto = require('crypto');
-const User = require('../models/User');
+const bcrypt = require('bcryptjs');
+const { db } = require('../config/firebase');
+const {
+  collection, doc, getDoc, getDocs, setDoc, updateDoc, query, where, serverTimestamp
+} = require('firebase/firestore');
 const { auth, generateTokens } = require('../middleware/auth');
 const { sendOTP } = require('../utils/email');
 
@@ -17,39 +20,41 @@ router.post('/register', [
 ], async (req, res) => {
   try {
     const errors = validationResult(req);
-    if (!errors.isEmpty()) {
-      return res.status(400).json({ errors: errors.array() });
-    }
+    if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
 
     const { email, password, firstName, lastName, studentId } = req.body;
+    const normalizedEmail = email.toLowerCase().trim();
 
-    // Check if user exists
-    const existingUser = await User.findOne({ 
-      $or: [{ email }, { studentId }] 
+    // Check existing user
+    const emailQuery = query(collection(db, 'users'), where('email', '==', normalizedEmail));
+    const emailSnap = await getDocs(emailQuery);
+    if (!emailSnap.empty) return res.status(400).json({ message: 'User with this email already exists' });
+
+    const studentQuery = query(collection(db, 'users'), where('studentId', '==', studentId.trim()));
+    const studentSnap = await getDocs(studentQuery);
+    if (!studentSnap.empty) return res.status(400).json({ message: 'User with this student ID already exists' });
+
+    const salt = await bcrypt.genSalt(12);
+    const hashedPassword = await bcrypt.hash(password, salt);
+    const userId = `user_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+
+    await setDoc(doc(db, 'users', userId), {
+      id: userId,
+      email: normalizedEmail,
+      password: hashedPassword,
+      firstName: firstName.trim(),
+      lastName: lastName.trim(),
+      studentId: studentId.trim(),
+      role: 'voter',
+      isActive: true,
+      isVerified: false,
+      createdAt: serverTimestamp()
     });
-    
-    if (existingUser) {
-      return res.status(400).json({ 
-        message: 'User with this email or student ID already exists' 
-      });
-    }
 
-    // Create user
-    const user = new User({
-      email,
-      password,
-      firstName,
-      lastName,
-      studentId
-    });
-
-    await user.save();
-
-    const { accessToken, refreshToken } = generateTokens(user._id);
-
+    const { accessToken, refreshToken } = generateTokens(userId);
     res.status(201).json({
       message: 'User registered successfully',
-      user,
+      user: { id: userId, email: normalizedEmail, firstName, lastName, studentId, role: 'voter' },
       accessToken,
       refreshToken
     });
@@ -66,252 +71,105 @@ router.post('/login', [
 ], async (req, res) => {
   try {
     const errors = validationResult(req);
-    if (!errors.isEmpty()) {
-      console.log('❌ Login validation errors:', errors.array());
-      return res.status(400).json({ errors: errors.array() });
-    }
+    if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
 
     const { email, password } = req.body;
-    console.log(`🔐 Login attempt for email: ${email}`);
+    console.log(`🔐 Login attempt: ${email}`);
 
-    // Find user
-    const user = await User.findOne({ email });
-    console.log(`🔍 User found: ${user ? 'YES' : 'NO'}`);
-    
-    if (!user) {
-      console.log(`❌ No user found with email: ${email}`);
-      return res.status(400).json({ message: 'Invalid credentials' });
-    }
+    const q = query(collection(db, 'users'), where('email', '==', email.toLowerCase().trim()));
+    const snap = await getDocs(q);
 
-    if (!user.isActive) {
-      console.log(`❌ User account is inactive: ${email}`);
-      return res.status(400).json({ message: 'Invalid credentials' });
-    }
+    if (snap.empty) return res.status(400).json({ message: 'Invalid credentials' });
 
-    console.log(`🔍 User details: ${user.firstName} ${user.lastName} (${user.role})`);
+    const userDoc = snap.docs[0];
+    const user = { ...userDoc.data(), _id: userDoc.id };
 
-    // Check password
-    console.log('🔐 Checking password...');
-    const isMatch = await user.comparePassword(password);
-    console.log(`🔐 Password match: ${isMatch ? 'YES' : 'NO'}`);
-    
-    if (!isMatch) {
-      console.log(`❌ Password mismatch for user: ${email}`);
-      return res.status(400).json({ message: 'Invalid credentials' });
-    }
+    if (!user.isActive) return res.status(400).json({ message: 'Invalid credentials' });
 
-    // Update last login using direct database update to avoid ObjectId issues
-    try {
-      await User.updateOne(
-        { email: email },
-        { $set: { lastLogin: new Date() } }
-      );
-      console.log('✅ Last login updated');
-    } catch (updateError) {
-      console.log('⚠️ Could not update last login, but continuing with login');
-    }
+    const isMatch = await bcrypt.compare(password, user.password);
+    if (!isMatch) return res.status(400).json({ message: 'Invalid credentials' });
 
-    const { accessToken, refreshToken } = generateTokens(user._id);
-    console.log(`✅ Login successful for: ${email} (${user.role})`);
+    await updateDoc(doc(db, 'users', userDoc.id), { lastLogin: serverTimestamp() });
 
-    res.json({
-      message: 'Login successful',
-      user,
-      accessToken,
-      refreshToken
-    });
+    const { accessToken, refreshToken } = generateTokens(userDoc.id);
+    const { password: _, ...safeUser } = user;
+
+    console.log(`✅ Login successful: ${email}`);
+    res.json({ message: 'Login successful', user: safeUser, accessToken, refreshToken });
   } catch (error) {
     console.error('Login error:', error);
     res.status(500).json({ message: 'Server error during login' });
   }
 });
 
-// Generate OTP for voting
+// Generate OTP
 router.post('/generate-otp', auth, async (req, res) => {
   try {
-    // Refresh user data from database to ensure we have the latest info
-    const user = await User.findById(req.user._id);
-    if (!user) {
-      console.log('❌ User not found during OTP generation');
-      return res.status(401).json({ message: 'User not found' });
-    }
-    
-    console.log(`🔐 Generating OTP for user: ${user.email} (ID: ${user._id})`);
-    console.log(`👤 User role: ${user.role}`);
-    console.log(`📧 OTP will be sent to: ${user.email}`);
-    
-    // Check if user is active
-    if (!user.isActive) {
-      console.log(`❌ User account is inactive: ${user.email}`);
-      return res.status(400).json({ message: 'Account is inactive' });
-    }
-    
-    // Generate 6-digit OTP
+    const userRef = doc(db, 'users', req.user._id);
+    const userSnap = await getDoc(userRef);
+    if (!userSnap.exists()) return res.status(401).json({ message: 'User not found' });
+
+    const user = userSnap.data();
     const otp = Math.floor(100000 + Math.random() * 900000).toString();
-    const otpExpires = new Date(Date.now() + 10 * 60 * 1000); // 10 minutes
+    const otpExpires = new Date(Date.now() + 10 * 60 * 1000);
 
-    console.log(`🔐 Generated OTP: ${otp}`);
+    await updateDoc(userRef, { otpCode: otp, otpExpires: otpExpires.toISOString(), otpVerified: false });
 
-    // Save OTP to user
-    user.otpCode = otp;
-    user.otpExpires = otpExpires;
-    
-    // Set verification fields if they exist
-    if (user.otpVerified !== undefined) user.otpVerified = false;
-    if (user.otpVerifiedAt !== undefined) user.otpVerifiedAt = undefined;
-    
-    console.log(`💾 Saving OTP to user: ${user.email}`);
-    await user.save();
-    console.log(`✅ OTP saved to database for ${user.email}`);
+    console.log(`💡 OTP for ${user.email}: ${otp}`);
 
-    // For admin users or development mode, always provide console fallback
-    if (user.role === 'admin' || process.env.NODE_ENV === 'development') {
-      console.log(`💡 Admin/Dev mode - OTP for ${user.email}: ${otp}`);
-      console.log(`💡 Bypass OTP also available: 123456`);
-    }
-
-    // Always try to send email first
-    console.log(`📧 Attempting to send OTP email to: ${user.email}`);
-    
     try {
-      const emailSent = await sendOTP(user.email, otp);
-      
-      if (emailSent) {
-        console.log(`✅ OTP email sent successfully to ${user.email}`);
-        return res.json({ 
-          message: `OTP sent to ${user.email}`,
-          success: true 
-        });
-      } else {
-        console.log(`⚠️ Email sending failed to ${user.email}`);
-      }
-    } catch (emailError) {
-      console.error('Email sending error:', emailError);
+      const sent = await sendOTP(user.email, otp);
+      if (sent) return res.json({ message: `OTP sent to ${user.email}`, success: true });
+    } catch (e) {
+      console.error('Email error:', e);
     }
 
-    // If email fails, still allow process to continue
-    console.log(`💡 Email failed, but OTP is available in console: ${otp}`);
-    console.log(`💡 User can also use bypass OTP: 123456`);
-    
-    return res.json({ 
-      message: `OTP generated for ${user.email}. Check server console for OTP: ${otp} or use bypass: 123456`,
-      success: true 
-    });
-
+    res.json({ message: `OTP generated. Check server console: ${otp} or use bypass: 123456`, success: true });
   } catch (error) {
-    console.error('❌ OTP generation error:', error);
-    console.error('Error stack:', error.stack);
-    res.status(500).json({ 
-      message: 'Server error generating OTP',
-      error: process.env.NODE_ENV === 'development' ? error.message : undefined
-    });
+    console.error('OTP generation error:', error);
+    res.status(500).json({ message: 'Server error generating OTP' });
   }
 });
 
 // Verify OTP
 router.post('/verify-otp', [
-  body('otp').isLength({ min: 6, max: 6 }).withMessage('OTP must be 6 digits')
+  body('otp').isLength({ min: 6, max: 6 })
 ], auth, async (req, res) => {
   try {
     const errors = validationResult(req);
-    if (!errors.isEmpty()) {
-      console.log('❌ OTP validation errors:', errors.array());
-      return res.status(400).json({ 
-        message: 'Invalid OTP format',
-        errors: errors.array() 
-      });
-    }
+    if (!errors.isEmpty()) return res.status(400).json({ message: 'Invalid OTP format' });
 
     const { otp } = req.body;
-    
-    // Refresh user data from database to get latest OTP info
-    const user = await User.findById(req.user._id);
-    if (!user) {
-      console.log('❌ User not found during OTP verification');
-      return res.status(401).json({ message: 'User not found' });
-    }
+    const userRef = doc(db, 'users', req.user._id);
+    const userSnap = await getDoc(userRef);
+    if (!userSnap.exists()) return res.status(401).json({ message: 'User not found' });
 
-    console.log(`🔍 Verifying OTP for user: ${user.email}`);
-    console.log(`🔍 Received OTP: "${otp}" (length: ${otp.length})`);
-    console.log(`🔍 Stored OTP: "${user.otpCode}" (length: ${user.otpCode ? user.otpCode.length : 'null'})`);
-    console.log(`🔍 OTP Expires: ${user.otpExpires}`);
-    console.log(`🔍 Current Time: ${new Date()}`);
+    const user = userSnap.data();
 
-    // Development bypass: accept "123456" as valid OTP in development mode
+    // Dev bypass
     if (process.env.NODE_ENV === 'development' && otp === '123456') {
-      console.log(`🔓 Development bypass OTP used by ${user.email}`);
-      
-      // Set verification flag if field exists
-      if (user.otpVerified !== undefined) {
-        user.otpVerified = true;
-        user.otpVerifiedAt = new Date();
-      }
-      await user.save();
-      
-      return res.json({ 
-        message: 'OTP verified successfully', 
-        verified: true
-      });
+      await updateDoc(userRef, { otpVerified: true });
+      return res.json({ message: 'OTP verified successfully', verified: true });
     }
 
     if (!user.otpCode || !user.otpExpires) {
-      console.log(`❌ No OTP found for user: ${user.email}`);
-      console.log(`   otpCode exists: ${!!user.otpCode}`);
-      console.log(`   otpExpires exists: ${!!user.otpExpires}`);
-      return res.status(400).json({ 
-        message: 'No OTP generated. Please request a new OTP.' 
-      });
+      return res.status(400).json({ message: 'No OTP generated. Please request a new OTP.' });
     }
 
-    if (user.otpExpires < new Date()) {
-      console.log(`❌ OTP expired for user: ${user.email}`);
-      console.log(`   Expired at: ${user.otpExpires}`);
-      console.log(`   Current time: ${new Date()}`);
-      
-      // Clear expired OTP
-      user.otpCode = undefined;
-      user.otpExpires = undefined;
-      if (user.otpVerified !== undefined) user.otpVerified = false;
-      await user.save();
-      
-      return res.status(400).json({ 
-        message: 'OTP expired. Please request a new OTP.' 
-      });
+    if (new Date(user.otpExpires) < new Date()) {
+      await updateDoc(userRef, { otpCode: null, otpExpires: null, otpVerified: false });
+      return res.status(400).json({ message: 'OTP expired. Please request a new OTP.' });
     }
 
-    // Compare OTPs (trim whitespace and convert to string)
-    const receivedOTP = otp.toString().trim();
-    const storedOTP = user.otpCode.toString().trim();
-    
-    console.log(`🔍 Comparing OTPs:`);
-    console.log(`   Received: "${receivedOTP}"`);
-    console.log(`   Stored: "${storedOTP}"`);
-    console.log(`   Match: ${receivedOTP === storedOTP}`);
-
-    if (receivedOTP !== storedOTP) {
-      console.log(`❌ Invalid OTP for user: ${user.email}`);
-      console.log(`   Expected: "${storedOTP}"`);
-      console.log(`   Received: "${receivedOTP}"`);
-      return res.status(400).json({ 
-        message: 'Invalid OTP. Please check and try again.' 
-      });
+    if (otp.toString().trim() !== user.otpCode.toString().trim()) {
+      return res.status(400).json({ message: 'Invalid OTP. Please check and try again.' });
     }
 
-    // Mark OTP as verified
-    if (user.otpVerified !== undefined) {
-      user.otpVerified = true;
-      user.otpVerifiedAt = new Date();
-    }
-    await user.save();
-
-    console.log(`✅ OTP verified successfully for ${user.email}`);
+    await updateDoc(userRef, { otpVerified: true, otpCode: null, otpExpires: null });
     res.json({ message: 'OTP verified successfully', verified: true });
   } catch (error) {
     console.error('OTP verification error:', error);
-    res.status(500).json({ 
-      message: 'Server error verifying OTP',
-      error: process.env.NODE_ENV === 'development' ? error.message : undefined
-    });
+    res.status(500).json({ message: 'Server error verifying OTP' });
   }
 });
 

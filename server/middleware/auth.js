@@ -1,32 +1,24 @@
 const jwt = require('jsonwebtoken');
-const User = require('../models/User');
+const { db } = require('../config/firebase');
+const { doc, getDoc } = require('firebase/firestore');
 
 const auth = async (req, res, next) => {
   try {
     const token = req.header('Authorization')?.replace('Bearer ', '');
-    
-    if (!token) {
-      return res.status(401).json({ message: 'No token, authorization denied' });
-    }
+    if (!token) return res.status(401).json({ message: 'No token, authorization denied' });
 
     const decoded = jwt.verify(token, process.env.JWT_SECRET);
-    
-    // Try to find user with multiple methods to handle ObjectId issues
-    let user = await User.findById(decoded.userId).select('-password');
-    
-    if (!user) {
-      // Try finding by string comparison if ObjectId fails
-      const allUsers = await User.find({}).select('-password');
-      user = allUsers.find(u => u._id.toString() === decoded.userId);
-    }
-    
-    if (!user || !user.isActive) {
-      console.log(`❌ User not found or inactive for token: ${decoded.userId}`);
+
+    const userRef = doc(db, 'users', decoded.userId);
+    const userSnap = await getDoc(userRef);
+
+    if (!userSnap.exists() || !userSnap.data().isActive) {
       return res.status(401).json({ message: 'Token is not valid' });
     }
 
-    req.user = user;
-    console.log(`🔐 Authenticated user: ${user.email} (ID: ${user._id})`);
+    const userData = userSnap.data();
+    const { password, ...user } = userData;
+    req.user = { ...user, _id: userSnap.id };
     next();
   } catch (error) {
     console.error('Auth middleware error:', error);
@@ -35,31 +27,17 @@ const auth = async (req, res, next) => {
 };
 
 const adminAuth = async (req, res, next) => {
-  try {
-    await auth(req, res, () => {
-      if (req.user.role !== 'admin') {
-        return res.status(403).json({ message: 'Admin access required' });
-      }
-      next();
-    });
-  } catch (error) {
-    res.status(401).json({ message: 'Authorization failed' });
-  }
+  await auth(req, res, () => {
+    if (req.user.role !== 'admin') {
+      return res.status(403).json({ message: 'Admin access required' });
+    }
+    next();
+  });
 };
 
 const generateTokens = (userId) => {
-  const accessToken = jwt.sign(
-    { userId },
-    process.env.JWT_SECRET,
-    { expiresIn: '15m' }
-  );
-  
-  const refreshToken = jwt.sign(
-    { userId },
-    process.env.JWT_REFRESH_SECRET,
-    { expiresIn: '7d' }
-  );
-  
+  const accessToken = jwt.sign({ userId }, process.env.JWT_SECRET, { expiresIn: '15m' });
+  const refreshToken = jwt.sign({ userId }, process.env.JWT_REFRESH_SECRET, { expiresIn: '7d' });
   return { accessToken, refreshToken };
 };
 
